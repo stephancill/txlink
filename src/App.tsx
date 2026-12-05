@@ -404,6 +404,23 @@ function wrapWalletSignFallbackResult(
   return result;
 }
 
+// EIP-1193 providers (e.g. MetaMask) may reject with plain `{ code, message }`
+// objects rather than Error instances; surface their message and code.
+function formatWalletError(error: unknown): string {
+  if (isJsonObject(error) || error instanceof Error) {
+    const err = error as { code?: unknown; message?: unknown; shortMessage?: unknown };
+    const message =
+      typeof err.shortMessage === "string" && err.shortMessage
+        ? err.shortMessage
+        : typeof err.message === "string" && err.message
+          ? err.message
+          : safeJsonStringify(error, 2);
+    const code = typeof err.code === "number" || typeof err.code === "string" ? err.code : null;
+    return code != null && !message.includes(`(${code})`) ? `${message} (${code})` : message;
+  }
+  return String(error);
+}
+
 async function executeWalletRequest(
   // wagmi/viem are typed for known methods; this app is intentionally generic.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -555,17 +572,23 @@ function buildRpcParams(
   // reused across accounts.
   if (Array.isArray(rawParams)) {
     const embedded = SENTINEL_EMBEDDED_METHODS.has(method);
-    if (
+    const params =
       fallbackAddress &&
       SENTINEL_SUBSTITUTION_METHODS.has(method) &&
       hasSubstituteSentinel(rawParams, embedded)
-    ) {
+        ? (replaceSubstituteSentinel(rawParams, fallbackAddress, embedded) as unknown[])
+        : rawParams;
+    // Wallets reject eth_sendTransaction without `from`, so fill it from the
+    // connected account for the array form too, matching the object form.
+    if (method === "eth_sendTransaction" && isJsonObject(params[0]) && params[0].from == null) {
       return {
         ok: true,
-        params: replaceSubstituteSentinel(rawParams, fallbackAddress, embedded) as unknown[],
+        params: fallbackAddress
+          ? [{ ...params[0], from: fallbackAddress }, ...params.slice(1)]
+          : params,
       };
     }
-    return { ok: true, params: rawParams };
+    return { ok: true, params };
   }
 
   if (!isJsonObject(rawParams)) {
@@ -1529,8 +1552,7 @@ function App() {
       } catch (err) {
         // Failed wallet responses are not persisted to the stored request; the
         // request stays pending so a retry still works. Errors are only shown locally.
-        const message = err instanceof Error ? err.message : String(err);
-        throw new Error(message);
+        throw new Error(formatWalletError(err));
       }
     },
   });
@@ -1554,10 +1576,9 @@ function App() {
   }, [rpcParams, requestError]);
 
   const responseText = React.useMemo(() => {
-    if (executionError) return executionError;
     if (result == null) return "";
     return typeof result === "string" ? result : safeJsonStringify(result, 2);
-  }, [executionError, result]);
+  }, [result]);
   const unavailableRequestMessage = React.useMemo(() => {
     if (isStoredRequestLoading) return "Loading stored request.";
     if (storedRequest && storedRequest.status !== "pending") {
@@ -1898,10 +1919,14 @@ function App() {
       );
     }
 
+    // Plain integers stay plain; only values large enough to plausibly be
+    // 18-decimal amounts get a scaled hint, since the ABI doesn't say which.
     const maybeUint256 = input?.type === "uint256" ? parseOptionalBigInt(value) : undefined;
     const formatted =
       maybeUint256 != null
-        ? formatBase18Significant(maybeUint256)
+        ? maybeUint256 >= 10n ** 15n
+          ? `${maybeUint256.toString()} (${formatBase18Significant(maybeUint256)})`
+          : maybeUint256.toString()
         : typeof value === "bigint"
           ? value.toString()
           : String(value);
@@ -2373,7 +2398,14 @@ function App() {
           </section>
         )}
 
-        {(result != null || executionError != null) && (
+        {executionError != null && result == null && (
+          <section className={alertClass(true)}>
+            <div>Wallet error</div>
+            <div className="mt-1 whitespace-pre-wrap">{executionError}</div>
+          </section>
+        )}
+
+        {result != null && (
           <section className="space-y-3">
             <div className="space-y-1">
               <h2>Response</h2>

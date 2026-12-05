@@ -28,9 +28,9 @@ Query params:
 - `chainId`: integer chain id to execute on.
 - `params`: URL-encoded JSON, either an object or an array.
 
-If `params` is a JSON array, it is treated as the exact JSON-RPC `params` array. If `params` is a JSON object, the app maps common method shapes and fills `from` from the connected wallet when possible.
+If `params` is a JSON array, it is treated as the exact JSON-RPC `params` array. (For `eth_sendTransaction` a missing `from` is still filled from the connected wallet.) If `params` is a JSON object, the app maps common method shapes and fills `from` from the connected wallet when possible.
 
-After execution, the page shows a copyable response or error. Ask the user to send back the tx hash, signature, or JSON response.
+After execution, the page shows a copyable response, or the wallet error in red (with its code, e.g. `Invalid params (-32602)`). Ask the user to send back the tx hash, signature, or JSON response.
 
 ### Direct personal_sign
 
@@ -163,7 +163,7 @@ Records expire after 7 days.
 
 ## Params Format
 
-- If `params` is a JSON array, it is treated as the exact JSON-RPC `params` array.
+- If `params` is a JSON array, it is treated as the exact JSON-RPC `params` array. The one exception: for `eth_sendTransaction` the app fills a missing `from` in the first element from the connected wallet.
 - If `params` is a JSON object, the app maps common method shapes and fills `from` from the connected wallet when possible.
 - For `eth_sendTransaction`, use `{ to, data?, value? }`; `from` may be omitted.
 - For `personal_sign`, use `{ message }` or `{ data }`; `address` may be omitted.

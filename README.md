@@ -150,7 +150,7 @@ Records expire after 7 days.
 
 ## Params Format
 
-- If `params` is a JSON array, it is treated as the exact JSON-RPC `params` array.
+- If `params` is a JSON array, it is treated as the exact JSON-RPC `params` array. The one exception: for `eth_sendTransaction` the app fills a missing `from` in the first element from the connected wallet.
 - If `params` is a JSON object, the app maps common method shapes and fills `from` from the connected wallet when possible.
 - For `eth_sendTransaction`, use `{ to, data?, value? }`; `from` may be omitted.
 - For `personal_sign`, use `{ message }` or `{ data }`; `address` may be omitted.
