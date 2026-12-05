@@ -18,15 +18,20 @@ import { createParser, parseAsInteger, useQueryState } from "nuqs";
 import * as React from "react";
 import {
   type Abi,
+  BaseError,
+  ContractFunctionRevertedError,
   createPublicClient,
   decodeFunctionData,
   erc20Abi,
+  ethAddress,
   type Hex,
+  hexToBigInt,
   formatUnits,
   hexToString,
   http,
   isAddress,
   isHex,
+  type PublicClient,
   stringToHex,
 } from "viem";
 import { mainnet } from "viem/chains";
@@ -858,6 +863,94 @@ function ExpandableCalldata({ value }: { value: string }) {
 
 // Bordered, divided "parameter table" styling mirroring the stupid-wallet-2
 // popup: a rounded container with 1px row separators and muted, small labels.
+type SimulationRequest = {
+  account: `0x${string}`;
+  calls: Array<{ to: `0x${string}`; data?: Hex; value?: bigint; gas?: bigint }>;
+};
+
+function toSimulationCall(call: unknown) {
+  if (!isJsonObject(call) || typeof call.to !== "string" || !isAddress(call.to)) return null;
+  const data = typeof call.data === "string" && isHex(call.data) ? call.data : undefined;
+  return {
+    to: call.to,
+    data,
+    value: parseOptionalBigInt(call.value),
+    gas: parseOptionalBigInt(call.gas),
+  };
+}
+
+// Build an eth_simulateV1 request from the final wallet params. Returns null
+// when the method isn't a transaction or the sender isn't known yet.
+function getSimulationRequest({
+  method,
+  params,
+}: {
+  method: string | null;
+  params: unknown[] | null;
+}): SimulationRequest | null {
+  const first = params?.[0];
+  if (!isJsonObject(first) || typeof first.from !== "string" || !isAddress(first.from)) {
+    return null;
+  }
+  if (isSubstituteAddress(first.from)) return null;
+
+  const rawCalls =
+    method === "eth_sendTransaction"
+      ? [first]
+      : method === "wallet_sendCalls" && Array.isArray(first.calls)
+        ? first.calls
+        : null;
+  if (!rawCalls || rawCalls.length === 0) return null;
+
+  const calls = rawCalls.map(toSimulationCall);
+  if (calls.some((call) => call == null)) return null;
+  return { account: first.from, calls: calls as SimulationRequest["calls"] };
+}
+
+// Arbitrary address for a state-override probe contract that returns the
+// native balance of an account.
+const BALANCE_PROBE_ADDRESS: `0x${string}` = "0x00000000000000000000000000000000ba1a9ce0";
+
+// viem's traceAssetChanges drops the native balance change on some nodes: its
+// post-balance helper is deployed from the zero address after a nonce reset and
+// fails with "contract address collision". Measure it ourselves instead by
+// calling a probe (PUSH20 account BALANCE, return it) before and after the calls.
+async function simulateNativeBalanceChange({
+  client,
+  request,
+}: {
+  client: PublicClient;
+  request: SimulationRequest;
+}) {
+  const code = `0x73${request.account.slice(2).toLowerCase()}3160005260206000f3` as Hex;
+  const probe = { account: request.account, to: BALANCE_PROBE_ADDRESS, data: "0x" as Hex };
+  const [pre, , post] = await client.simulateBlocks({
+    blocks: [
+      { calls: [probe], stateOverrides: [{ address: BALANCE_PROBE_ADDRESS, code }] },
+      { calls: request.calls.map((call) => ({ ...call, account: request.account })) },
+      { calls: [probe] },
+    ],
+  });
+  const preBalance = pre?.calls[0]?.data;
+  const postBalance = post?.calls[0]?.data;
+  if (!preBalance || !postBalance || preBalance === "0x" || postBalance === "0x") {
+    throw new Error("Could not read native balance from simulation");
+  }
+  return hexToBigInt(postBalance) - hexToBigInt(preBalance);
+}
+
+function getRevertReason(error: unknown) {
+  if (error instanceof BaseError) {
+    const reverted = error.walk((e) => e instanceof ContractFunctionRevertedError);
+    if (reverted instanceof ContractFunctionRevertedError) {
+      if (reverted.reason) return reverted.reason;
+      if (reverted.data?.errorName) return reverted.data.errorName;
+      if (reverted.raw) return `reverted with data ${reverted.raw}`;
+    }
+  }
+  return formatWalletError(error);
+}
+
 function SectionList({ children }: { children: React.ReactNode }) {
   return (
     <div className="divide-y divide-gray-200 overflow-hidden border border-gray-200">
@@ -1496,6 +1589,57 @@ function App() {
     enabled: !!walletTypedData && !!publicClient && chainInfo != null,
   });
 
+  const simulationRequest = React.useMemo(
+    () => getSimulationRequest({ method, params: rpcParams }),
+    [method, rpcParams],
+  );
+  const simulationQuery = useQuery({
+    queryKey: ["simulation", requestedChainId, safeJsonStringify(simulationRequest)] as const,
+    queryFn: async () => {
+      if (!publicClient || !simulationRequest) throw new Error("Nothing to simulate");
+      const simulate = (traceAssetChanges: boolean) =>
+        publicClient.simulateCalls({
+          account: simulationRequest.account,
+          calls: simulationRequest.calls,
+          traceAssetChanges,
+        });
+      // Token tracing needs eth_createAccessList, which some upstream RPCs
+      // don't serve. Fall back to an untraced run and say tokens are missing.
+      const tracedSimulation = simulate(true).then(
+        (simulation) => ({ simulation, tokenTraceError: null as string | null }),
+        async (error: unknown) => ({
+          simulation: await simulate(false),
+          tokenTraceError: formatWalletError(error),
+        }),
+      );
+      const [{ simulation, tokenTraceError }, nativeDiff] = await Promise.all([
+        tracedSimulation,
+        simulateNativeBalanceChange({ client: publicClient, request: simulationRequest }),
+      ]);
+      const nativeCurrency = chainInfo?.nativeCurrency;
+      const tokenChanges = simulation.assetChanges
+        .filter((change) => change.token.address.toLowerCase() !== ethAddress)
+        .map((change) => ({
+          address: change.token.address,
+          symbol: change.token.symbol,
+          decimals: change.token.decimals,
+          diff: change.value.diff,
+        }));
+      const balanceChanges = [
+        {
+          address: ethAddress,
+          symbol: nativeCurrency?.symbol ?? "ETH",
+          decimals: nativeCurrency?.decimals ?? 18,
+          diff: nativeDiff,
+        },
+        ...tokenChanges,
+      ].filter((change) => change.diff !== 0n);
+      return { results: simulation.results, balanceChanges, tokenTraceError };
+    },
+    enabled: !!publicClient && !!simulationRequest,
+    retry: false,
+  });
+
   const executionMutation = useMutation({
     mutationFn: async () => {
       if (!walletRpc || !method || !built.ok) {
@@ -1937,6 +2081,75 @@ function App() {
         {typeof value === "string" && isAddress(value)
           ? renderAddressValue(value, getKnownAddressLabel(value))
           : formatted}
+      </>
+    );
+  }
+
+  function renderSimulation() {
+    if (method !== "eth_sendTransaction" && method !== "wallet_sendCalls") return null;
+
+    let body: React.ReactNode;
+    if (!simulationRequest) {
+      body = <div className="text-gray-500">Connect a wallet to simulate this request.</div>;
+    } else if (simulationQuery.isLoading) {
+      body = <div className="text-gray-500">Simulating</div>;
+    } else if (simulationQuery.error) {
+      body = (
+        <div className={alertClass(true)}>
+          <div>Simulation failed</div>
+          <div className="mt-1 whitespace-pre-wrap">{getRevertReason(simulationQuery.error)}</div>
+        </div>
+      );
+    } else if (simulationQuery.data) {
+      const { results, balanceChanges: changes, tokenTraceError } = simulationQuery.data;
+      const totalGas = results.reduce((sum, r) => sum + r.gasUsed, 0n);
+      body = (
+        <SectionList>
+          {results.map((r, idx) => (
+            <SectionRow
+              // biome-ignore lint/suspicious/noArrayIndexKey: results are positional
+              key={idx}
+              label={results.length > 1 ? `Call ${idx + 1}` : "Result"}
+            >
+              {r.status === "success" ? (
+                <>Success, {r.gasUsed.toLocaleString()} gas</>
+              ) : (
+                <span className="text-red-700">Reverts: {getRevertReason(r.error)}</span>
+              )}
+            </SectionRow>
+          ))}
+          {results.length > 1 && (
+            <SectionRow label="Total gas">{totalGas.toLocaleString()}</SectionRow>
+          )}
+          <SectionRow label="Balance changes">
+            {changes.length === 0 ? (
+              <span className="text-gray-500">None</span>
+            ) : (
+              changes.map((change) => (
+                <div key={change.address}>
+                  {change.diff > 0n ? "+" : ""}
+                  {formatUnits(change.diff, change.decimals ?? 0)}{" "}
+                  {change.symbol ??
+                    renderAddressValue(change.address, getKnownAddressLabel(change.address))}
+                </div>
+              ))
+            )}
+            {tokenTraceError && (
+              <div className="text-gray-500">
+                Token balance changes unavailable: {tokenTraceError}
+              </div>
+            )}
+          </SectionRow>
+        </SectionList>
+      );
+    } else {
+      body = <div className="text-gray-500">Waiting for chain info</div>;
+    }
+
+    return (
+      <>
+        <h3>Simulation</h3>
+        {body}
       </>
     );
   }
@@ -2485,6 +2698,7 @@ function App() {
                   )}
 
                   {renderRequestJson()}
+                  {renderSimulation()}
                 </>
               )}
 

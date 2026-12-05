@@ -166,6 +166,7 @@ Records expire after 7 days.
 - If `params` is a JSON array, it is treated as the exact JSON-RPC `params` array. The one exception: for `eth_sendTransaction` the app fills a missing `from` in the first element from the connected wallet.
 - If `params` is a JSON object, the app maps common method shapes and fills `from` from the connected wallet when possible.
 - For `eth_sendTransaction`, use `{ to, data?, value? }`; `from` may be omitted.
+- `eth_sendTransaction` and `wallet_sendCalls` requests are simulated with `eth_simulateV1` once the sender is known (from `params` or the connected wallet). The page shows each call's status, gas used, revert reason, and the sender's ETH and token balance changes before the user opens the request.
 - For `personal_sign`, use `{ message }` or `{ data }`; `address` may be omitted.
 - For `eth_signTypedData_v4`, use `{ typedData }` or `{ data }`; `address` may be omitted.
 - For `wallet_sendCalls`, use `{ calls: [{ to, data, value? }, ...] }`; `from` may be omitted. For account substitution, put `0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` (all `a`'s) wherever the connected account's address belongs — the top-level `from`, a call `to`, or an ABI-encoded address inside call `data` — and the app replaces every occurrence with the connected account's address. This lets an agent prepare contract calls before the user's address is known.
