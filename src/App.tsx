@@ -1731,7 +1731,7 @@ function App() {
     if (!isConnected) return "Connect your wallet above to open this request.";
     if (needsChainSwitch) return `Switch to chainId ${requestedChainId} to continue.`;
     if (requestError) return null;
-    if (!walletRpc) return "Waiting for wallet client.";
+    if (!walletRpc) return "Connecting to your wallet…";
     return "Waiting until this request is ready.";
   }, [
     isConnected,
@@ -2143,7 +2143,7 @@ function App() {
         </SectionList>
       );
     } else {
-      body = <div className="text-gray-500">Waiting for chain info</div>;
+      body = <div className="text-gray-500">Loading network details</div>;
     }
 
     return (
@@ -2691,7 +2691,7 @@ function App() {
                           disabled={!walletRpc}
                           onClick={() => chainSwitchMutation.mutate()}
                         >
-                          {walletRpc ? `Switch to ${chainInfo.name}` : "Waiting for wallet client…"}
+                          {walletRpc ? `Switch to ${chainInfo.name}` : "Connecting to your wallet…"}
                         </button>
                       )}
                     </div>
